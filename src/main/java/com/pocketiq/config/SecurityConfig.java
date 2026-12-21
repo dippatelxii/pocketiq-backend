@@ -22,7 +22,8 @@ public class SecurityConfig {
                 .requestMatchers(
                 		"/api/health",
                 	    "/api/auth/register",
-                	    "/api/auth/login"
+                	    "/api/auth/login",
+                	    "/api/onboarding"
                 	    ).permitAll()
                 .anyRequest().authenticated()
             )
