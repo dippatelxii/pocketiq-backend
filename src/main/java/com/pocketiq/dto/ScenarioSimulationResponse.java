@@ -13,8 +13,20 @@ public record ScenarioSimulationResponse(
         BigDecimal startingAccessibleBalance,
         BigDecimal protectedReserve,
         List<String> dataWarnings,
+        List<SpendingAssumption> spendingAssumptions,
         List<Plan> plans
 ) {
+    public record SpendingAssumption(
+            String category,
+            BigDecimal plannedMonthly,
+            BigDecimal observedMonthlyAverage,
+            BigDecimal fixedMonthly,
+            BigDecimal suggestedVariableMonthly,
+            BigDecimal selectedVariableMonthly,
+            int transactionCount,
+            String source
+    ) {}
+
     public record Plan(
             String id,
             String name,

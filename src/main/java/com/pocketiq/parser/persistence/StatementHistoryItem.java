@@ -25,6 +25,9 @@ public record StatementHistoryItem(
             String description,
             BigDecimal withdrawals,
             BigDecimal deposits,
-            BigDecimal balance
+            BigDecimal balance,
+            String category,
+            String categorySource,
+            boolean excludedFromSpending
     ) {}
 }

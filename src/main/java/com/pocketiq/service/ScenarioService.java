@@ -73,11 +73,14 @@ public class ScenarioService {
         String currency = request.currency().toUpperCase();
         LocalDate projectionEnd = request.dueDate().plusMonths(6);
         Long userId = currentUserService.getCurrentUserId();
+        String userEmail = currentUserService.getCurrentUser().getEmail();
         List<BankAccount> accounts = accountRepository.findByStudentProfileUserIdOrderByIdAsc(userId);
         List<FundingSource> funding = fundingRepository.findByStudentProfileUserIdOrderByIdAsc(userId);
-        List<RecurringExpense> expenses = expenseRepository.findByStudentProfileUserIdOrderByIdAsc(userId);
+        List<RecurringExpense> expenses = expenseRepository.findByStudentProfileUserIdOrderByIdAsc(userId).stream()
+                .filter(e -> currency.equalsIgnoreCase(e.getCurrency())).toList();
         List<UpcomingPayment> payments = paymentRepository.findByStudentProfileUserIdOrderByIdAsc(userId);
 
+        // Use the latest saved account balances, excluding accounts the user explicitly excludes.
         BigDecimal startingBalance = accounts.stream()
                 .filter(a -> currency.equalsIgnoreCase(a.getCurrency()))
                 .filter(a -> !request.excludedAccountIds().contains(a.getId()))
@@ -89,6 +92,13 @@ public class ScenarioService {
             warnings.add("Accounts in other currencies were excluded; no foreign-exchange conversion was assumed.");
         if (accounts.stream().anyMatch(a -> request.excludedAccountIds().contains(a.getId())))
             warnings.add("One or more accounts were excluded from accessible cash as requested.");
+        java.time.LocalDateTime oldestBalanceUpdate = accounts.stream()
+                .filter(a -> currency.equalsIgnoreCase(a.getCurrency()))
+                .filter(a -> !request.excludedAccountIds().contains(a.getId()))
+                .map(BankAccount::getBalanceUpdatedAt).filter(java.util.Objects::nonNull)
+                .min(java.time.LocalDateTime::compareTo).orElse(null);
+        if (oldestBalanceUpdate != null && oldestBalanceUpdate.toLocalDate().isBefore(today.minusDays(30)))
+            warnings.add("At least one included account balance was last updated more than 30 days ago. Refresh account balances before relying on this projection.");
         if (funding.stream().anyMatch(f -> f.getEstimatedAmount() != null && f.getNextExpectedDate() == null))
             warnings.add("Some funding sources have no next expected date and were not projected.");
         if (funding.stream().anyMatch(f -> f.getSourceType() == FundingSourceType.GIC))
@@ -100,27 +110,73 @@ public class ScenarioService {
         if (funding.stream().anyMatch(f -> f.getFrequency() == FundingFrequency.IRREGULAR && f.isRecurring()))
             warnings.add("Irregular recurring funding was counted only when a next expected date was provided; later dates cannot be predicted reliably.");
 
-        List<RecurringExpense> eligibleVariable = expenses.stream()
-                .filter(e -> currency.equalsIgnoreCase(e.getCurrency()))
-                .filter(e -> e.getExpenseType() != null && e.getExpenseType().name().equals("VARIABLE"))
-                .filter(e -> e.getAmount() != null && e.getAmount().compareTo(BigDecimal.ZERO) > 0)
-                .filter(e -> e.getNextDueDate() != null)
-                .toList();
-
-        List<ScenarioSimulationResponse.Plan> plans = new ArrayList<>();
-        plans.add(buildPlan("baseline", "Keep current budget", "No existing expense changes. Shows the impact of the new payment on the current plan.", 0,
-                request, currency, today, projectionEnd, startingBalance, funding, expenses, payments, eligibleVariable));
-        if (!eligibleVariable.isEmpty()) {
-            plans.add(buildPlan("moderate", "Moderate adjustment", "Illustrative 10% reduction to recorded variable expenses only. Review whether each change is realistic before using it.", 10,
-                    request, currency, today, projectionEnd, startingBalance, funding, expenses, payments, eligibleVariable));
-            plans.add(buildPlan("stronger", "Stronger adjustment", "Illustrative 20% reduction to recorded variable expenses only. This is a comparison, not a recommendation to cut essential spending.", 20,
-                    request, currency, today, projectionEnd, startingBalance, funding, expenses, payments, eligibleVariable));
-        } else {
-            warnings.add("No expenses are marked VARIABLE, so automatic adjustment examples were not generated. You can still assess affordability using the baseline plan.");
+        // Pull the same corrected, rule-aware statement data used by Planned vs Actual.
+        ScenarioComparisonResponse comparison = getPlannedVsActual(currency, null);
+        java.util.Map<String, ScenarioComparisonResponse.CategoryComparison> comparisonByCategory = new java.util.HashMap<>();
+        comparison.categories().forEach(row -> comparisonByCategory.put(row.category(), row));
+        java.util.Map<String, BigDecimal> manualMonthly = new java.util.HashMap<>();
+        java.util.Map<String, BigDecimal> fixedMonthly = new java.util.HashMap<>();
+        for (ExpenseCategory category : ExpenseCategory.values()) {
+            manualMonthly.put(category.name(), ZERO);
+            fixedMonthly.put(category.name(), ZERO);
+        }
+        for (RecurringExpense expense : expenses) {
+            if (expense.getAmount() == null || expense.getFrequency() == null || expense.getCategory() == null) continue;
+            String key = expense.getCategory().name();
+            BigDecimal monthly = monthlyEquivalent(expense.getAmount(), expense.getFrequency());
+            manualMonthly.merge(key, monthly, BigDecimal::add);
+            if (expense.getExpenseType() != null && expense.getExpenseType().name().equals("FIXED"))
+                fixedMonthly.merge(key, monthly, BigDecimal::add);
         }
 
+        List<ScenarioSimulationResponse.SpendingAssumption> assumptions = new ArrayList<>();
+        java.util.Map<String, BigDecimal> variableMonthlyTargets = new java.util.LinkedHashMap<>();
+        for (ExpenseCategory category : ExpenseCategory.values()) {
+            String key = category.name();
+            ScenarioComparisonResponse.CategoryComparison observed = comparisonByCategory.get(key);
+            BigDecimal observedAverage = observed == null || observed.actualMonthlyAverage() == null ? ZERO : observed.actualMonthlyAverage();
+            int transactionCount = observed == null ? 0 : observed.transactionCount();
+            BigDecimal planned = manualMonthly.getOrDefault(key, ZERO);
+            BigDecimal defaultTotal = observedAverage.signum() > 0 ? observedAverage : planned;
+            BigDecimal selectedTotal = request.categoryMonthlyTargets().containsKey(key)
+                    ? request.categoryMonthlyTargets().get(key) : defaultTotal;
+            if (selectedTotal == null || selectedTotal.signum() < 0) selectedTotal = ZERO;
+            BigDecimal fixed = fixedMonthly.getOrDefault(key, ZERO);
+            BigDecimal suggestedVariable = defaultTotal.subtract(fixed).max(ZERO).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal selectedVariable = selectedTotal.subtract(fixed).max(ZERO).setScale(2, RoundingMode.HALF_UP);
+            variableMonthlyTargets.put(key, selectedVariable);
+            if (planned.signum() > 0 || observedAverage.signum() > 0 || selectedTotal.signum() > 0 || transactionCount > 0) {
+                String source = observedAverage.signum() > 0 && request.categoryMonthlyTargets().containsKey(key)
+                        ? "User-adjusted target informed by statement history"
+                        : observedAverage.signum() > 0 ? "Statement history average; user may adjust"
+                        : planned.signum() > 0 ? "Manual budget; user may adjust" : "User-entered target";
+                assumptions.add(new ScenarioSimulationResponse.SpendingAssumption(key, planned, observedAverage,
+                        fixed, suggestedVariable, selectedVariable, transactionCount, source));
+            }
+        }
+
+        List<RecurringExpense> fixedExpenses = expenses.stream()
+                .filter(e -> e.getExpenseType() != null && e.getExpenseType().name().equals("FIXED"))
+                .filter(e -> e.getAmount() != null && e.getAmount().signum() > 0 && e.getNextDueDate() != null)
+                .toList();
+        List<ScenarioSimulationResponse.Plan> plans = new ArrayList<>();
+        plans.add(buildPlan("baseline", "Keep current budget", "Uses your latest saved account balances, dated funding, fixed commitments and editable monthly spending assumptions.",
+                0, request, currency, today, projectionEnd, startingBalance, funding, fixedExpenses, payments, variableMonthlyTargets));
+        if (variableMonthlyTargets.values().stream().anyMatch(v -> v.signum() > 0)) {
+            plans.add(buildPlan("moderate", "Moderate adjustment", "Illustrative 10% reduction to the editable variable-spending assumptions. Fixed commitments remain unchanged.",
+                    10, request, currency, today, projectionEnd, startingBalance, funding, fixedExpenses, payments, variableMonthlyTargets));
+            plans.add(buildPlan("stronger", "Stronger adjustment", "Illustrative 20% reduction to the editable variable-spending assumptions. This is a comparison, not a recommendation to cut essential spending.",
+                    20, request, currency, today, projectionEnd, startingBalance, funding, fixedExpenses, payments, variableMonthlyTargets));
+        } else {
+            warnings.add("No variable-spending assumptions are available. Add statement history or monthly targets to compare adjustment scenarios.");
+        }
+        if (!comparison.hasStatementData())
+            warnings.add("No statement history was available; defaults use your manual recurring budgets. You can edit every monthly target.");
+        else
+            warnings.add("Statement averages use corrected transaction categories, exclude flagged transactions and verified duplicate/transfer rows, and are divided across the represented calendar months.");
+
         return new ScenarioSimulationResponse(request.title(), request.amount(), currency, today, projectionEnd,
-                startingBalance, request.protectedReserve(), List.copyOf(warnings), List.copyOf(plans));
+                startingBalance, request.protectedReserve(), List.copyOf(warnings), List.copyOf(assumptions), List.copyOf(plans));
     }
 
     @Transactional(readOnly = true)
@@ -191,6 +247,7 @@ public class ScenarioService {
             String description = tx.getDescription() == null ? "" :
                     tx.getDescription().toLowerCase(java.util.Locale.ROOT);
             if (isNonActivityRow(description)) { nonActivity++; continue; }
+            if (tx.isExcludedFromSpending()) { transfers++; continue; }
             if (matchedTransferIds.contains(tx.getId())) { transfers++; continue; }
             if (selectedMonth != null && !java.time.YearMonth.from(tx.getTxDate()).equals(selectedMonth)) continue;
 
@@ -200,7 +257,9 @@ public class ScenarioService {
             first = first == null || tx.getTxDate().isBefore(first) ? tx.getTxDate() : first;
             last = last == null || tx.getTxDate().isAfter(last) ? tx.getTxDate() : last;
 
-            String category = classifyExpense(description);
+            String category = tx.getCategory();
+            if (category == null || category.isBlank()) category = classifyExpense(description);
+            try { ExpenseCategory.valueOf(category); } catch (IllegalArgumentException ex) { category = classifyExpense(description); }
             actual.merge(category, withdrawal, BigDecimal::add);
             counts.merge(category, 1, Integer::sum);
             String bank = tx.getStatement() == null ? "Unknown bank" :
@@ -274,6 +333,7 @@ public class ScenarioService {
             for (BankStatementTransactionEntity deposit : transactions) {
                 if (deposit.getId() == null || deposit.getId().equals(withdrawal.getId()) || deposit.getTxDate() == null
                         || deposit.getDeposits() == null || deposit.getDeposits().signum() <= 0) continue;
+                if (withdrawal.getStatement() == null || deposit.getStatement() == null) continue;
                 if (withdrawal.getStatement().getId().equals(deposit.getStatement().getId())) continue;
                 if (withdrawal.getWithdrawals().compareTo(deposit.getDeposits()) == 0
                         && Math.abs(java.time.temporal.ChronoUnit.DAYS.between(withdrawal.getTxDate(), deposit.getTxDate())) <= 3) {
@@ -315,13 +375,10 @@ public class ScenarioService {
 
     private ScenarioSimulationResponse.Plan buildPlan(String id, String name, String explanation, int reduction,
             ScenarioSimulationRequest request, String currency, LocalDate start, LocalDate end,
-            BigDecimal startingBalance, List<FundingSource> funding, List<RecurringExpense> expenses,
-            List<UpcomingPayment> payments, List<RecurringExpense> variableExpenses) {
+            BigDecimal startingBalance, List<FundingSource> funding, List<RecurringExpense> fixedExpenses,
+            List<UpcomingPayment> payments, java.util.Map<String, BigDecimal> variableMonthlyTargets) {
         List<Event> events = new ArrayList<>();
         for (FundingSource source : funding) {
-            // A GIC is an asset already represented by a bank/account balance, not new income.
-            // Counting it again as a dated inflow can double-count funds, especially when the
-            // related account is excluded from accessible cash for this scenario.
             if (source.getSourceType() == FundingSourceType.GIC) continue;
             if (!currency.equalsIgnoreCase(source.getCurrency()) || source.getEstimatedAmount() == null || source.getNextExpectedDate() == null) continue;
             if (source.getEstimatedAmount().signum() <= 0) continue;
@@ -335,16 +392,27 @@ public class ScenarioService {
                 }
             }
         }
-        for (RecurringExpense expense : expenses) {
+        // Fixed commitments retain their actual due dates. Variable manual expenses are
+        // represented by the category targets below, avoiding double counting.
+        for (RecurringExpense expense : fixedExpenses) {
             if (!currency.equalsIgnoreCase(expense.getCurrency()) || expense.getAmount() == null || expense.getNextDueDate() == null) continue;
-            BigDecimal amount = expense.getAmount();
-            if (reduction > 0 && expense.getExpenseType() != null && expense.getExpenseType().name().equals("VARIABLE")) {
-                amount = amount.multiply(BigDecimal.valueOf(100L - reduction)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-            }
             LocalDate date = expense.getNextDueDate();
             while (!date.isAfter(end)) {
-                if (!date.isBefore(start)) addEvent(events, date, end, amount.negate(), "Expense: " + expense.getExpenseName(), "EXPENSE");
+                if (!date.isBefore(start)) addEvent(events, date, end, expense.getAmount().negate(), "Fixed expense: " + expense.getExpenseName(), "EXPENSE");
                 date = advance(date, expense.getFrequency().name());
+            }
+        }
+        // Spread the monthly variable estimate as a dated mid-month cash outflow.
+        for (var entry : variableMonthlyTargets.entrySet()) {
+            BigDecimal amount = entry.getValue();
+            if (amount == null || amount.signum() <= 0) continue;
+            if (reduction > 0) amount = amount.multiply(BigDecimal.valueOf(100L - reduction))
+                    .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
+            LocalDate date = LocalDate.of(start.getYear(), start.getMonth(), Math.min(15, start.lengthOfMonth()));
+            if (date.isBefore(start)) date = date.plusMonths(1);
+            while (!date.isAfter(end)) {
+                events.add(new Event(date, amount.negate(), entry.getKey().replace('_', ' ') + " estimated monthly spending", "EXPENSE", 1));
+                date = date.plusMonths(1);
             }
         }
         for (UpcomingPayment payment : payments) {
@@ -369,62 +437,41 @@ public class ScenarioService {
             dueDateBalance = startingBalance;
             for (ScenarioSimulationResponse.TimelinePoint point : timeline) if (!point.date().isAfter(request.dueDate())) dueDateBalance = point.projectedBalance();
         }
-        BigDecimal monthlySavings = eligibleVariableSavings(variableExpenses, reduction);
-        List<ScenarioSimulationResponse.VariableExpenseAdjustment> adjustments = variableExpenseAdjustments(variableExpenses, reduction);
+        BigDecimal monthlySavings = variableMonthlyTargets.values().stream().map(v -> v.multiply(BigDecimal.valueOf(reduction))
+                .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)).reduce(ZERO, BigDecimal::add).setScale(2, RoundingMode.HALF_UP);
+        List<ScenarioSimulationResponse.VariableExpenseAdjustment> adjustments = new ArrayList<>();
+        variableMonthlyTargets.forEach((category, current) -> {
+            BigDecimal savings = current.multiply(BigDecimal.valueOf(reduction)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
+            adjustments.add(new ScenarioSimulationResponse.VariableExpenseAdjustment(category, current,
+                    current.subtract(savings).setScale(2, RoundingMode.HALF_UP), savings));
+        });
         BigDecimal shortfall = request.protectedReserve().subtract(lowest).max(ZERO).setScale(2, RoundingMode.HALF_UP);
         boolean aboveReserve = lowest.compareTo(request.protectedReserve()) >= 0;
         boolean nonNegative = lowest.compareTo(ZERO) >= 0;
         List<String> insights = new ArrayList<>();
         if (nonNegative) insights.add("The projected accessible balance does not go below zero in this timeline.");
-        else insights.add("The projection becomes negative. The student needs additional confirmed funds, a different payment arrangement, or a revised plan.");
+        else insights.add("The projection becomes negative. Additional confirmed funds or a revised payment plan may be needed.");
         if (aboveReserve) insights.add("The projected balance stays at or above the protected reserve.");
         else insights.add("The plan falls below the protected reserve by " + shortfall + " " + currency + ".");
-        if (reduction > 0) insights.add("This comparison assumes a " + reduction + "% reduction across recorded variable expenses; fixed expenses remain unchanged.");
-        if (timeline.isEmpty()) insights.add("No dated income or expense events were available in the projection window; verify missing dates in the financial profile.");
+        if (reduction > 0) insights.add("This comparison reduces the editable variable-spending assumptions by " + reduction + "%; fixed commitments remain unchanged.");
+        if (timeline.isEmpty()) insights.add("No dated income or expense events were available in the projection window; verify missing dates in your financial profile.");
         return new ScenarioSimulationResponse.Plan(id, name, explanation, reduction, monthlySavings,
                 dueDateBalance.setScale(2, RoundingMode.HALF_UP), lowest.setScale(2, RoundingMode.HALF_UP), lowestDate,
-                balance.setScale(2, RoundingMode.HALF_UP), shortfall, aboveReserve, nonNegative, List.copyOf(insights), adjustments, List.copyOf(timeline));
+                balance.setScale(2, RoundingMode.HALF_UP), shortfall, aboveReserve, nonNegative, List.copyOf(insights),
+                List.copyOf(adjustments), List.copyOf(timeline));
     }
 
-
-    private List<ScenarioSimulationResponse.VariableExpenseAdjustment> variableExpenseAdjustments(
-            List<RecurringExpense> expenses, int reduction) {
-        List<ScenarioSimulationResponse.VariableExpenseAdjustment> adjustments = new ArrayList<>();
-        for (RecurringExpense expense : expenses) {
-            BigDecimal currentMonthly = monthlyEquivalent(expense.getAmount(), expense.getFrequency());
-            BigDecimal savings = currentMonthly.multiply(BigDecimal.valueOf(reduction))
-                    .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-            BigDecimal adjustedMonthly = currentMonthly.subtract(savings).setScale(2, RoundingMode.HALF_UP);
-            adjustments.add(new ScenarioSimulationResponse.VariableExpenseAdjustment(
-                    safeName(expense.getExpenseName(), "Variable expense"),
-                    currentMonthly, adjustedMonthly, savings));
-        }
-        return List.copyOf(adjustments);
-    }
-
+    /** Converts a recurring expense amount into a monthly equivalent. */
     private BigDecimal monthlyEquivalent(BigDecimal amount, ExpenseFrequency frequency) {
-        BigDecimal factor = switch (frequency) {
-            case WEEKLY -> BigDecimal.valueOf(52).divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-            case BIWEEKLY -> BigDecimal.valueOf(26).divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-            case YEARLY -> BigDecimal.ONE.divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-            case MONTHLY -> BigDecimal.ONE;
+        if (amount == null || frequency == null) return ZERO;
+        BigDecimal monthly = switch (frequency) {
+            case WEEKLY -> amount.multiply(BigDecimal.valueOf(52))
+                    .divide(BigDecimal.valueOf(12), 2, RoundingMode.HALF_UP);
+            case BIWEEKLY -> amount.multiply(BigDecimal.valueOf(26))
+                    .divide(BigDecimal.valueOf(12), 2, RoundingMode.HALF_UP);
+            case MONTHLY -> amount;
+            case YEARLY -> amount.divide(BigDecimal.valueOf(12), 2, RoundingMode.HALF_UP);
         };
-        return amount.multiply(factor).setScale(2, RoundingMode.HALF_UP);
-    }
-
-    private BigDecimal eligibleVariableSavings(List<RecurringExpense> expenses, int reduction) {
-        if (reduction == 0) return ZERO;
-        BigDecimal monthly = ZERO;
-        for (RecurringExpense expense : expenses) {
-            BigDecimal amount = expense.getAmount().multiply(BigDecimal.valueOf(reduction)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-            BigDecimal factor = switch (expense.getFrequency()) {
-                case WEEKLY -> BigDecimal.valueOf(52).divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-                case BIWEEKLY -> BigDecimal.valueOf(26).divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-                case YEARLY -> BigDecimal.ONE.divide(BigDecimal.valueOf(12), 8, RoundingMode.HALF_UP);
-                case MONTHLY -> BigDecimal.ONE;
-            };
-            monthly = monthly.add(amount.multiply(factor));
-        }
         return monthly.setScale(2, RoundingMode.HALF_UP);
     }
 

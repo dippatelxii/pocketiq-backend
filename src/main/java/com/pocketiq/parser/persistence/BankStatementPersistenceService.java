@@ -17,13 +17,26 @@ public class BankStatementPersistenceService {
 
     private final BankStatementRepository statementRepository;
     private final BankStatementTransactionRepository transactionRepository;
+    private final com.pocketiq.parser.persistence.rules.CategorizationRuleRepository ruleRepository;
 
     public BankStatementPersistenceService(
             BankStatementRepository statementRepository,
-            BankStatementTransactionRepository transactionRepository
+            BankStatementTransactionRepository transactionRepository,
+            com.pocketiq.parser.persistence.rules.CategorizationRuleRepository ruleRepository
     ) {
         this.statementRepository = statementRepository;
         this.transactionRepository = transactionRepository;
+        this.ruleRepository = ruleRepository;
+    }
+
+    private String autoCategory(String d) {
+        if (d.matches(".*(rent|landlord|property management).*")) return "RENT";
+        if (d.matches(".*(grocery|groceries|walmart|no frills|food basics|metro|loblaws|sobeys|multi-food|dollarama).*")) return "GROCERIES";
+        if (d.matches(".*(uber|lyft|transit|bus|taxi|gas station|esso|shell).*")) return "TRANSPORTATION";
+        if (d.matches(".*(phone|wireless|rogers|bell|telus|fido|freedom mobile).*")) return "PHONE";
+        if (d.matches(".*(internet|hydro|utility).*")) return "UTILITIES";
+        if (d.matches(".*(tuition|university|college).*")) return "OTHER";
+        return "OTHER";
     }
 
     public boolean isDuplicate(String userId, String fileHash) {
@@ -74,6 +87,16 @@ public class BankStatementPersistenceService {
             row.setWithdrawals(tx.withdrawals());
             row.setDeposits(tx.deposits());
             row.setBalance(tx.balance());
+            String description = tx.description() == null ? "" : tx.description().toLowerCase(java.util.Locale.ROOT);
+            row.setCategory(autoCategory(description));
+            row.setCategorySource("AUTO");
+            for (var rule : ruleRepository.findByUserIdOrderByCreatedAtDesc(userId)) {
+                if (description.contains(rule.getKeyword().toLowerCase(java.util.Locale.ROOT))) {
+                    row.setCategory(rule.getCategory());
+                    row.setCategorySource("RULE");
+                    break;
+                }
+            }
             rows.add(row);
         }
 
