@@ -40,7 +40,7 @@ public class BankStatementParsingService {
         this.config = config;
     }
 
-    public ParsedBankStatement parsePdf(byte[] pdfBytes) {
+    public ParsedBankStatement parsePdf(byte[] pdfBytes, CanadianBank selectedBank) {
         String validationError = securityValidator.validate(pdfBytes);
         if (validationError != null) {
             sanitizer.wipe(pdfBytes);
@@ -58,17 +58,23 @@ public class BankStatementParsingService {
 
         if (rawText == null || rawText.isBlank()) {
             log.warn("Statement PDF contained no extractable text");
-            return ParsedBankStatement.bypassed(CanadianBank.UNKNOWN, "NO_EXTRACTABLE_TEXT");
+            return ParsedBankStatement.bypassed(
+                    selectedBank != null ? selectedBank : CanadianBank.UNKNOWN,
+                    "NO_EXTRACTABLE_TEXT"
+            );
         }
 
-        // Step 1: Identify Bank
-        ParsedStepResult<CanadianBank> bankStep = bankIdentifier.identify(rawText);
+        // Step 1: Use the dropdown-selected bank; fall back to header detection only if missing
+        ParsedStepResult<CanadianBank> bankStep = (selectedBank != null && selectedBank != CanadianBank.UNKNOWN)
+                ? ParsedStepResult.success("BANK_IDENTIFIER", selectedBank)
+                : bankIdentifier.identify(rawText);
+
         if (!bankStep.isPresent() || bankStep.value() == CanadianBank.UNKNOWN) {
             log.info("Bank identification bypassed: code={}", bankStep.warningCode());
             return ParsedBankStatement.bypassed(CanadianBank.UNKNOWN, "BANK_NOT_IDENTIFIED");
         }
 
-        // Step 2: Dispatch Individual Bank Parser
+        // Step 2: Trigger the bank-specific parser
         Optional<BankStatementParser> parserOpt = parserRegistry.findParser(bankStep.value());
         if (parserOpt.isEmpty()) {
             log.info("No parser available for bank={}", bankStep.value().getCode());
