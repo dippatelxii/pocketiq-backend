@@ -1,5 +1,7 @@
 package com.pocketiq.parser.web;
 
+import org.springframework.web.bind.annotation.CrossOrigin;
+import org.springframework.web.bind.annotation.RequestMethod;
 import com.pocketiq.parser.BankStatementImportService;
 import com.pocketiq.parser.config.ParserConfig;
 import com.pocketiq.parser.model.CanadianBank;
@@ -20,6 +22,12 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/statements")
+@CrossOrigin(
+        origins = "http://localhost:4200",
+        allowedHeaders = "*",
+        methods = { RequestMethod.POST, RequestMethod.OPTIONS },
+        allowCredentials = "true"
+)
 public class StatementUploadController {
 
     private final BankStatementImportService importService;

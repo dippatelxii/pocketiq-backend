@@ -64,6 +64,147 @@ public abstract class AbstractCanadianBankParser implements BankStatementParser 
     protected abstract List<Pattern> closingBalancePatterns();
     protected abstract List<Pattern> transactionLinePatterns();
 
+    private static final String MONTH_TOKEN =
+            "(?:Jan(?:uary|v(?:ier)?)?|F(?:eb(?:ruary)?|[eé]v(?:r(?:ier)?)?)|Mar(?:ch|s)?|A(?:pr(?:il)?|vr(?:il)?)|Ma[iy]"
+            + "|Jun(?:e)?|Juin|Juil(?:let)?|Jul(?:y)?|A(?:ug(?:ust)?|o[uû]t?)"
+            + "|Sep(?:t(?:ember|embre)?)?|Oct(?:ober|obre)?|Nov(?:ember|embre)?|D[eé]c(?:ember|embre)?)\\.?";
+
+    private static final String DATE_TOKEN =
+            "(?:\\d{1,2}\\s+" + MONTH_TOKEN + "(?:\\s+(?:19|20)\\d{2})?"
+            + "|" + MONTH_TOKEN + "\\s+\\d{1,2}(?:,?\\s+(?:19|20)\\d{2})?"
+            + "|\\d{4}-\\d{2}-\\d{2}"
+            + "|\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?)";
+
+    private static final Pattern LEADING_DATE_PATTERN =
+            Pattern.compile("^(?<date>" + DATE_TOKEN + ")(?:\\s+(?<rest>.*))?$", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern DATE_RANGE_LINE_PATTERN =
+            Pattern.compile("^" + DATE_TOKEN + "\\s+(?:to|through|-)\\s+" + DATE_TOKEN, Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern TRAILING_AMOUNT_PATTERN =
+            Pattern.compile("(?:^|\\s)" + AMT + "(?:\\s+" + AMT + ")?$", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern NON_TX_BOUNDARY_PATTERN = Pattern.compile(
+            "^(?:(?:details\\s+of\\s+your\\s+account\\s+activity"
+            + "|date\\s+(?:description|transactions?|details)"
+            + "|opening\\s+balance"
+            + "|closing\\s+balance"
+            + "|previous\\s+balance"
+            + "|balance\\s+forward"
+            + "|brought\\s+forward"
+            + "|carried\\s+forward"
+            + "|subtotal"
+            + "|total\\s+(?:deposits|withdrawals|credits|debits)"
+            + "|account\\s+(?:number|summary|activity)"
+            + "|statement\\s+(?:period|date))\\b.*"
+            + "|page\\s+\\d+(?:\\s+of\\s+\\d+)?"
+            + "|\\d+\\s+of\\s+\\d+"
+            + "|[-_=*–—\\s]{3,})$",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern ACTIVITY_END_PATTERN = Pattern.compile(
+            "^(?:closing\\s+balance|total\\s+(?:deposits|withdrawals|credits|debits)|opening\\s+balance|previous\\s+balance)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern BOILERPLATE_LINE_PATTERN = Pattern.compile(
+            "^(?:please\\s+review|for\\s+more\\s+information|important\\s+notice|branch\\s+address"
+            + "|transit\\s+number|customer\\s+service|continued\\s+on\\s+next\\s+page"
+            + "|www\\.|https?://|1-\\d{3}-\\d{3}-\\d{4})\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    protected List<String> normalizeTransactionLines(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return List.of();
+        }
+
+        List<String> normalized = new ArrayList<>();
+        List<String> pending = new ArrayList<>();
+        String currentDate = null;
+
+        for (String rawLine : rawText.split("\\R")) {
+            String trimmed = rawLine
+                    .replace('\u00A0', ' ')
+                    .replace('\u2007', ' ')
+                    .replace('\u202F', ' ')
+                    .trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+
+            if (NON_TX_BOUNDARY_PATTERN.matcher(trimmed).matches()) {
+                if (!pending.isEmpty()) {
+                    normalized.addAll(pending);
+                    pending.clear();
+                }
+                normalized.add(trimmed);
+                if (ACTIVITY_END_PATTERN.matcher(trimmed).find()) {
+                    currentDate = null;
+                }
+                continue;
+            }
+
+            if (DATE_RANGE_LINE_PATTERN.matcher(trimmed).find()) {
+                if (!pending.isEmpty()) {
+                    normalized.addAll(pending);
+                    pending.clear();
+                }
+                normalized.add(trimmed);
+                continue;
+            }
+
+            Matcher dateMatcher = LEADING_DATE_PATTERN.matcher(trimmed);
+            if (dateMatcher.matches()) {
+                if (!pending.isEmpty()) {
+                    normalized.addAll(pending);
+                    pending.clear();
+                }
+                currentDate = dateMatcher.group("date").trim();
+                String rest = dateMatcher.group("rest");
+                if (rest == null || rest.isBlank()) {
+                    continue; // Date-only line; keep currentDate for the next line
+                }
+                rest = rest.trim();
+                if (TRAILING_AMOUNT_PATTERN.matcher(rest).find()) {
+                    normalized.add(currentDate + " " + rest);
+                } else {
+                    pending.add(rest);
+                }
+                continue;
+            }
+
+            if (currentDate == null) {
+                normalized.add(trimmed);
+                continue;
+            }
+
+            if (TRAILING_AMOUNT_PATTERN.matcher(trimmed).find()) {
+                String prefix = pending.isEmpty() ? "" : String.join(" ", pending) + " ";
+                normalized.add(currentDate + " " + prefix + trimmed);
+                pending.clear();
+            } else if (BOILERPLATE_LINE_PATTERN.matcher(trimmed).find()) {
+                if (!pending.isEmpty()) {
+                    normalized.addAll(pending);
+                    pending.clear();
+                }
+                normalized.add(trimmed);
+            } else {
+                if (pending.size() >= 3) {
+                    normalized.addAll(pending);
+                    pending.clear();
+                }
+                pending.add(trimmed);
+            }
+        }
+
+        if (!pending.isEmpty()) {
+            normalized.addAll(pending);
+        }
+        return normalized;
+    }
+
     @Override
     public ParsedBankStatement parse(String rawText, int maxLineLength, int maxTransactions, int maxDescriptionLength) {
         CanadianBank bank = supportedBank();
@@ -207,7 +348,7 @@ public abstract class AbstractCanadianBankParser implements BankStatementParser 
         BigDecimal previousBalance = openingBalance;
         List<TransactionActivity> activities = new ArrayList<>();
 
-        for (String rawLine : rawText.split("\\R")) {
+        for (String rawLine : normalizeTransactionLines(rawText)) {
             if (activities.size() >= maxTransactions) {
                 skippedRows.incrementAndGet();
                 break;
@@ -252,8 +393,16 @@ public abstract class AbstractCanadianBankParser implements BankStatementParser 
                     skippedRows.incrementAndGet();
                     continue;
                 }
+
                 if (balance != null) {
                     previousBalance = balance;
+                    } else if (previousBalance != null) {
+                    if (deposit != null) {
+                        previousBalance = previousBalance.add(deposit);
+                    }
+                    if (withdrawal != null) {
+                        previousBalance = previousBalance.subtract(withdrawal);
+                    }
                 }
 
                 activities.add(new TransactionActivity(txDate, desc, withdrawal, deposit, balance));
