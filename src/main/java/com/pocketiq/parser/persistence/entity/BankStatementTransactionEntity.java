@@ -41,6 +41,13 @@ public class BankStatementTransactionEntity {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
 
+    public Long getId() { return id; }
+    public LocalDate getTxDate() { return txDate; }
+    public String getDescription() { return description; }
+    public BigDecimal getWithdrawals() { return withdrawals; }
+    public BigDecimal getDeposits() { return deposits; }
+    public BigDecimal getBalance() { return balance; }
+
     public void setStatement(BankStatementEntity statement) { this.statement = statement; }
     public void setUserId(String userId) { this.userId = userId; }
     public void setUsername(String username) { this.username = username; }

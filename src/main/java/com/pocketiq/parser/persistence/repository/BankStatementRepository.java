@@ -7,4 +7,5 @@ import java.util.List;
 
 public interface BankStatementRepository extends JpaRepository<BankStatementEntity, Long> {
     List<BankStatementEntity> findByUserIdOrderByCreatedAtDesc(String userId);
+    boolean existsByUserIdAndFileHash(String userId, String fileHash);
 }

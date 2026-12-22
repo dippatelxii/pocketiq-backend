@@ -5,7 +5,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 
 @Entity
-@Table(name = "bank_statements")
+@Table(name = "bank_statements", uniqueConstraints = @UniqueConstraint(name = "uk_bank_statement_user_hash", columnNames = {"user_id", "file_hash"}))
 public class BankStatementEntity {
 
     @Id
@@ -20,6 +20,9 @@ public class BankStatementEntity {
 
     @Column(name = "bank_code", nullable = false, length = 32)
     private String bankCode;
+
+    @Column(name = "file_hash", length = 64)
+    private String fileHash;
 
     @Column(name = "opening_balance", precision = 19, scale = 2)
     private BigDecimal openingBalance;
@@ -46,6 +49,19 @@ public class BankStatementEntity {
     private Instant createdAt = Instant.now();
 
     public Long getId() { return id; }
+    public String getUserId() { return userId; }
+    public String getUsername() { return username; }
+    public String getBankCode() { return bankCode; }
+    public String getFileHash() { return fileHash; }
+    public BigDecimal getOpeningBalance() { return openingBalance; }
+    public BigDecimal getTotalDeposits() { return totalDeposits; }
+    public BigDecimal getTotalWithdrawals() { return totalWithdrawals; }
+    public BigDecimal getClosingBalance() { return closingBalance; }
+    public String getParseStatus() { return parseStatus; }
+    public String getSkippedSteps() { return skippedSteps; }
+    public int getSkippedActivityRows() { return skippedActivityRows; }
+    public Instant getCreatedAt() { return createdAt; }
+    public void setFileHash(String fileHash) { this.fileHash = fileHash; }
     public void setUserId(String userId) { this.userId = userId; }
     public void setUsername(String username) { this.username = username; }
     public void setBankCode(String bankCode) { this.bankCode = bankCode; }

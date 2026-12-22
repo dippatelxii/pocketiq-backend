@@ -26,11 +26,16 @@ public class BankStatementPersistenceService {
         this.transactionRepository = transactionRepository;
     }
 
+    public boolean isDuplicate(String userId, String fileHash) {
+        return statementRepository.existsByUserIdAndFileHash(userId, fileHash);
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public SavedStatementSummary insertParsedStatement(
             ParsedBankStatement parsed,
             String userId,
-            String username
+            String username,
+            String fileHash
     ) {
         if (parsed == null) {
             throw new IllegalArgumentException("Parsed statement cannot be null");
@@ -43,6 +48,7 @@ public class BankStatementPersistenceService {
         statement.setUserId(userId);
         statement.setUsername(username);
         statement.setBankCode(parsed.getBank().getCode());
+        statement.setFileHash(fileHash);
         statement.setOpeningBalance(parsed.getOpeningBalanceResult().value());
         statement.setTotalDeposits(parsed.getTotalDepositsResult().value());
         statement.setTotalWithdrawals(parsed.getTotalWithdrawalsResult().value());

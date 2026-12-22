@@ -6,10 +6,16 @@ import com.pocketiq.parser.BankStatementImportService;
 import com.pocketiq.parser.config.ParserConfig;
 import com.pocketiq.parser.model.CanadianBank;
 import com.pocketiq.parser.persistence.SavedStatementSummary;
+import com.pocketiq.parser.persistence.StatementHistoryItem;
+import com.pocketiq.parser.persistence.entity.BankStatementTransactionEntity;
+import com.pocketiq.parser.persistence.repository.BankStatementRepository;
+import com.pocketiq.parser.persistence.repository.BankStatementTransactionRepository;
+import java.util.List;
 import com.pocketiq.parser.security.SensitiveDataSanitizer;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -25,7 +31,7 @@ import java.util.Map;
 @CrossOrigin(
         origins = "http://localhost:4200",
         allowedHeaders = "*",
-        methods = { RequestMethod.POST, RequestMethod.OPTIONS },
+        methods = { RequestMethod.GET, RequestMethod.POST, RequestMethod.OPTIONS },
         allowCredentials = "true"
 )
 public class StatementUploadController {
@@ -33,15 +39,50 @@ public class StatementUploadController {
     private final BankStatementImportService importService;
     private final ParserConfig config;
     private final SensitiveDataSanitizer sanitizer;
+    private final BankStatementRepository statementRepository;
+    private final BankStatementTransactionRepository transactionRepository;
 
     public StatementUploadController(
             BankStatementImportService importService,
             ParserConfig config,
-            SensitiveDataSanitizer sanitizer
+            SensitiveDataSanitizer sanitizer,
+            BankStatementRepository statementRepository,
+            BankStatementTransactionRepository transactionRepository
     ) {
         this.importService = importService;
         this.config = config;
         this.sanitizer = sanitizer;
+        this.statementRepository = statementRepository;
+        this.transactionRepository = transactionRepository;
+    }
+
+    @GetMapping
+    public ResponseEntity<?> getStatementHistory(Principal principal) {
+        if (principal == null || principal.getName() == null || principal.getName().isBlank()) {
+            return ResponseEntity.status(401).body(Map.of("message", "Authentication required."));
+        }
+        List<StatementHistoryItem> history = statementRepository
+                .findByUserIdOrderByCreatedAtDesc(principal.getName())
+                .stream()
+                .map(statement -> {
+                    List<BankStatementTransactionEntity> txs =
+                            transactionRepository.findByStatementIdAndUserIdOrderByTxDateAsc(
+                                    statement.getId(), principal.getName());
+                    List<StatementHistoryItem.TransactionItem> items = txs.stream()
+                            .map(tx -> new StatementHistoryItem.TransactionItem(
+                                    tx.getId(), tx.getTxDate(), tx.getDescription(),
+                                    tx.getWithdrawals(), tx.getDeposits(), tx.getBalance()))
+                            .toList();
+                    return new StatementHistoryItem(
+                            statement.getId(), statement.getBankCode(),
+                            statement.getOpeningBalance(), statement.getTotalDeposits(),
+                            statement.getTotalWithdrawals(), statement.getClosingBalance(),
+                            statement.getParseStatus(), statement.getSkippedSteps(),
+                            statement.getSkippedActivityRows(), statement.getCreatedAt(),
+                            items.size(), items);
+                })
+                .toList();
+        return ResponseEntity.ok(history);
     }
 
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -84,6 +125,9 @@ public class StatementUploadController {
                     authenticatedUser
             );
 
+            if (summary.duplicate()) {
+                return ResponseEntity.status(409).body(summary);
+            }
             if (!summary.inserted()) {
                 return ResponseEntity.status(422).body(summary);
             }
