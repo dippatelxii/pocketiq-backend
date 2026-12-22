@@ -1,5 +1,7 @@
 package com.pocketiq.parser.core;
 
+import com.pocketiq.parser.model.ParseStatus;
+import java.util.List;
 import com.pocketiq.parser.config.ParserConfig;
 import com.pocketiq.parser.model.CanadianBank;
 import com.pocketiq.parser.model.ParsedBankStatement;
@@ -64,15 +66,31 @@ public class BankStatementParsingService {
             );
         }
 
-        // Step 1: Use the dropdown-selected bank; fall back to header detection only if missing
+        // Step 1: Identify the uploaded statement's bank and reject mismatches
+        ParsedStepResult<CanadianBank> detectedStep = bankIdentifier.identify(rawText);
+        if (selectedBank != null && selectedBank != CanadianBank.UNKNOWN
+                && detectedStep.isPresent()
+                && detectedStep.value() != CanadianBank.UNKNOWN
+                && detectedStep.value() != selectedBank) {
+            log.warn("Bank mismatch: selected={}, detected={}",
+                    selectedBank.getCode(), detectedStep.value().getCode());
+            return new ParsedBankStatement(
+                    ParsedStepResult.success("BANK_IDENTIFIER", selectedBank),
+                    "BANK_IDENTIFIER",
+                    ParsedStepResult.bypassed("OPENING_BALANCE", "INCORRECT_BANK"),
+                    ParsedStepResult.bypassed("TOTAL_DEPOSITS", "INCORRECT_BANK"),
+                    ParsedStepResult.bypassed("TOTAL_WITHDRAWALS", "INCORRECT_BANK"),
+                    ParsedStepResult.bypassed("CLOSING_BALANCE", "INCORRECT_BANK"),
+                    ParsedStepResult.bypassed("DETAILED_ACTIVITY", "INCORRECT_BANK"),
+                    0,
+                    ParseStatus.INCORRECT_BANK,
+                    List.of("Incorrect Bank & Statement Configuration")
+            );
+        }
+
         ParsedStepResult<CanadianBank> bankStep = (selectedBank != null && selectedBank != CanadianBank.UNKNOWN)
                 ? ParsedStepResult.success("BANK_IDENTIFIER", selectedBank)
-                : bankIdentifier.identify(rawText);
-
-        if (!bankStep.isPresent() || bankStep.value() == CanadianBank.UNKNOWN) {
-            log.info("Bank identification bypassed: code={}", bankStep.warningCode());
-            return ParsedBankStatement.bypassed(CanadianBank.UNKNOWN, "BANK_NOT_IDENTIFIED");
-        }
+                : detectedStep;
 
         // Step 2: Trigger the bank-specific parser
         Optional<BankStatementParser> parserOpt = parserRegistry.findParser(bankStep.value());

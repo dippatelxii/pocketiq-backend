@@ -4,5 +4,6 @@ public enum ParseStatus {
     SUCCESS,
     PARTIAL_SUCCESS,
     BYPASSED,
+    INCORRECT_BANK,
     FAILED
 }

@@ -56,7 +56,19 @@ public class BankStatementImportService {
         }
 
         ParsedBankStatement parsed = parsingService.parsePdf(pdfBytes, selectedBank);
-
+        
+        if (parsed.getStatus() == ParseStatus.INCORRECT_BANK) {
+            return new SavedStatementSummary(
+                    false,
+                    null,
+                    parsed.getBank().getCode(),
+                    "Incorrect Bank & Statement Configuration",
+                    0,
+                    0,
+                    parsed.getWarnings()
+            );
+        }
+        
         if (!parsed.isReadyForInsert(config.isAllowPartialInsert())) {
             return new SavedStatementSummary(
                     false,
