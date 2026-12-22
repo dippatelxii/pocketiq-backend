@@ -21,6 +21,15 @@ public class ScenarioController {
     @org.springframework.web.bind.annotation.GetMapping("/context")
     public ScenarioContextResponse getContext() { return scenarioService.getContext(); }
 
+    @org.springframework.web.bind.annotation.GetMapping("/comparison")
+    public com.pocketiq.dto.ScenarioComparisonResponse getPlannedVsActual(
+            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "CAD") String currency,
+            @org.springframework.web.bind.annotation.RequestParam(required = false) String month) {
+        java.time.YearMonth selectedMonth = (month == null || month.isBlank())
+                ? null : java.time.YearMonth.parse(month);
+        return scenarioService.getPlannedVsActual(currency, selectedMonth);
+    }
+
     @PostMapping("/simulate")
     public ScenarioSimulationResponse simulate(@Valid @RequestBody ScenarioSimulationRequest request) {
         return scenarioService.simulate(request);

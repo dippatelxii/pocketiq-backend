@@ -7,4 +7,5 @@ import java.util.List;
 
 public interface BankStatementTransactionRepository extends JpaRepository<BankStatementTransactionEntity, Long> {
     List<BankStatementTransactionEntity> findByStatementIdAndUserIdOrderByTxDateAsc(Long statementId, String userId);
+    List<BankStatementTransactionEntity> findByUserIdOrderByTxDateAsc(String userId);
 }

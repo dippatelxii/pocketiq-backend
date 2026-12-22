@@ -3,6 +3,10 @@ package com.pocketiq.service;
 import com.pocketiq.dto.ScenarioContextResponse;
 import com.pocketiq.dto.ScenarioSimulationRequest;
 import com.pocketiq.dto.ScenarioSimulationResponse;
+import com.pocketiq.dto.ScenarioComparisonResponse;
+import com.pocketiq.parser.persistence.entity.BankStatementTransactionEntity;
+import com.pocketiq.parser.persistence.repository.BankStatementTransactionRepository;
+import com.pocketiq.enums.ExpenseCategory;
 import com.pocketiq.entity.BankAccount;
 import com.pocketiq.entity.FundingSource;
 import com.pocketiq.entity.RecurringExpense;
@@ -34,17 +38,20 @@ public class ScenarioService {
     private final FundingSourceRepository fundingRepository;
     private final RecurringExpenseRepository expenseRepository;
     private final UpcomingPaymentRepository paymentRepository;
+    private final BankStatementTransactionRepository statementTransactionRepository;
 
     public ScenarioService(CurrentUserService currentUserService,
                            BankAccountRepository accountRepository,
                            FundingSourceRepository fundingRepository,
                            RecurringExpenseRepository expenseRepository,
-                           UpcomingPaymentRepository paymentRepository) {
+                           UpcomingPaymentRepository paymentRepository,
+                           BankStatementTransactionRepository statementTransactionRepository) {
         this.currentUserService = currentUserService;
         this.accountRepository = accountRepository;
         this.fundingRepository = fundingRepository;
         this.expenseRepository = expenseRepository;
         this.paymentRepository = paymentRepository;
+        this.statementTransactionRepository = statementTransactionRepository;
     }
 
     @Transactional(readOnly = true)
@@ -114,6 +121,196 @@ public class ScenarioService {
 
         return new ScenarioSimulationResponse(request.title(), request.amount(), currency, today, projectionEnd,
                 startingBalance, request.protectedReserve(), List.copyOf(warnings), List.copyOf(plans));
+    }
+
+    @Transactional(readOnly = true)
+    public ScenarioComparisonResponse getPlannedVsActual(String currency, java.time.YearMonth selectedMonth) {
+        Long userId = currentUserService.getCurrentUserId();
+        String userEmail = currentUserService.getCurrentUser().getEmail();
+        String normalizedCurrency = currency == null || currency.isBlank() ? "CAD" : currency.toUpperCase();
+        List<BankStatementTransactionEntity> transactions =
+                statementTransactionRepository.findByUserIdOrderByTxDateAsc(userEmail);
+
+        List<RecurringExpense> plannedExpenses = expenseRepository.findByStudentProfileUserIdOrderByIdAsc(userId).stream()
+                .filter(e -> normalizedCurrency.equalsIgnoreCase(e.getCurrency())).toList();
+
+        java.util.Map<String, BigDecimal> planned = new java.util.LinkedHashMap<>();
+        java.util.Map<String, BigDecimal> actual = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        java.util.Map<String, List<ScenarioComparisonResponse.TransactionDetail>> details =
+                new java.util.LinkedHashMap<>();
+        java.util.Map<String, BigDecimal> upcomingAmounts = new java.util.LinkedHashMap<>();
+        java.util.Map<String, LocalDate> upcomingDates = new java.util.LinkedHashMap<>();
+
+        for (ExpenseCategory category : ExpenseCategory.values()) {
+            planned.put(category.name(), ZERO);
+            actual.put(category.name(), ZERO);
+            counts.put(category.name(), 0);
+            details.put(category.name(), new ArrayList<>());
+            upcomingAmounts.put(category.name(), ZERO);
+        }
+
+        LocalDate today = LocalDate.now();
+        for (RecurringExpense expense : plannedExpenses) {
+            if (expense.getAmount() == null || expense.getFrequency() == null || expense.getCategory() == null) continue;
+            String category = expense.getCategory().name();
+            planned.merge(category, monthlyEquivalent(expense.getAmount(), expense.getFrequency()), BigDecimal::add);
+            LocalDate dueDate = expense.getNextDueDate();
+            if (dueDate != null && !dueDate.isBefore(today)
+                    && (upcomingDates.get(category) == null || dueDate.isBefore(upcomingDates.get(category)))) {
+                upcomingDates.put(category, dueDate);
+                upcomingAmounts.put(category, expense.getAmount());
+            }
+        }
+
+        List<BankStatementTransactionEntity> uniqueTransactions = new ArrayList<>();
+        java.util.Map<String, Long> seenTransactions = new java.util.HashMap<>();
+        int duplicateRows = 0;
+        for (BankStatementTransactionEntity tx : transactions) {
+            String key = transactionFingerprint(tx);
+            Long statementId = tx.getStatement() == null ? null : tx.getStatement().getId();
+            Long previousStatementId = key == null ? null : seenTransactions.get(key);
+            if (previousStatementId != null && statementId != null && !previousStatementId.equals(statementId)) {
+                duplicateRows++;
+                continue;
+            }
+            if (key != null && statementId != null) seenTransactions.putIfAbsent(key, statementId);
+            uniqueTransactions.add(tx);
+        }
+
+        Set<Long> matchedTransferIds = findMatchedTransferIds(uniqueTransactions);
+        LocalDate first = null;
+        LocalDate last = null;
+        int transfers = 0;
+        int nonActivity = 0;
+        int spendingCount = 0;
+        BigDecimal totalSpending = ZERO;
+
+        for (BankStatementTransactionEntity tx : uniqueTransactions) {
+            if (tx.getTxDate() == null) { nonActivity++; continue; }
+            String description = tx.getDescription() == null ? "" :
+                    tx.getDescription().toLowerCase(java.util.Locale.ROOT);
+            if (isNonActivityRow(description)) { nonActivity++; continue; }
+            if (matchedTransferIds.contains(tx.getId())) { transfers++; continue; }
+            if (selectedMonth != null && !java.time.YearMonth.from(tx.getTxDate()).equals(selectedMonth)) continue;
+
+            BigDecimal withdrawal = tx.getWithdrawals();
+            if (withdrawal == null || withdrawal.signum() <= 0) continue;
+
+            first = first == null || tx.getTxDate().isBefore(first) ? tx.getTxDate() : first;
+            last = last == null || tx.getTxDate().isAfter(last) ? tx.getTxDate() : last;
+
+            String category = classifyExpense(description);
+            actual.merge(category, withdrawal, BigDecimal::add);
+            counts.merge(category, 1, Integer::sum);
+            String bank = tx.getStatement() == null ? "Unknown bank" :
+                    (tx.getStatement().getBankCode() == null ? "Unknown bank" : tx.getStatement().getBankCode());
+            details.get(category).add(new ScenarioComparisonResponse.TransactionDetail(
+                    tx.getTxDate(), tx.getDescription(), withdrawal.setScale(2, RoundingMode.HALF_UP), bank));
+            totalSpending = totalSpending.add(withdrawal);
+            spendingCount++;
+        }
+
+        int months = first == null || last == null ? 0
+                : (last.getYear() - first.getYear()) * 12 + last.getMonthValue() - first.getMonthValue() + 1;
+        int coveredDays = first == null || last == null ? 0
+                : (int) java.time.temporal.ChronoUnit.DAYS.between(first, last) + 1;
+        int divisor = selectedMonth != null ? 1 : Math.max(months, 1);
+
+        List<ScenarioComparisonResponse.CategoryComparison> rows = new ArrayList<>();
+        for (ExpenseCategory category : ExpenseCategory.values()) {
+            String key = category.name();
+            BigDecimal total = actual.get(key).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal average = total.divide(BigDecimal.valueOf(divisor), 2, RoundingMode.HALF_UP);
+            BigDecimal budget = planned.get(key).setScale(2, RoundingMode.HALF_UP);
+            LocalDate nextDue = upcomingDates.get(key);
+            BigDecimal nextDueAmount = upcomingAmounts.get(key).setScale(2, RoundingMode.HALF_UP);
+            String status;
+            if (total.signum() > 0) status = "RECORDED_SPENDING";
+            else if (nextDue != null) status = "UPCOMING";
+            else status = "NO_MATCHING_TRANSACTIONS";
+            rows.add(new ScenarioComparisonResponse.CategoryComparison(
+                    key, budget, total, average,
+                    average.subtract(budget).setScale(2, RoundingMode.HALF_UP),
+                    counts.get(key), nextDueAmount, nextDue, status,
+                    List.copyOf(details.get(key))));
+        }
+
+        List<String> notes = new ArrayList<>();
+        notes.add("Statement withdrawals are treated as actual spending; deposits are not treated as spending.");
+        notes.add("Only transfers matched by amount, date proximity and different statement accounts are excluded. Unmatched e-transfers remain spending until verified.");
+        if (selectedMonth != null) {
+            notes.add("Showing eligible transactions dated in " + selectedMonth + " only. Category actual totals and monthly averages both reflect this selected month.");
+        } else if (months == 0) {
+            notes.add("No dated spending transactions were found in the uploaded statements.");
+        } else if (months == 1) {
+            notes.add("Only one calendar month is represented; this average may not reflect a normal month.");
+        } else {
+            notes.add("Actual monthly averages divide eligible spending by the number of calendar months represented.");
+        }
+        notes.add("A future due date is a reminder only; it does not hide transactions already recorded.");
+        notes.add("No matching transaction does not prove that a bill was paid or unpaid. Check cash purchases and statements that have not been uploaded.");
+
+        return new ScenarioComparisonResponse(
+                !transactions.isEmpty(), first, last, months, coveredDays,
+                uniqueTransactions.size(), spendingCount, transfers, duplicateRows, nonActivity,
+                totalSpending.setScale(2, RoundingMode.HALF_UP), List.copyOf(rows), List.copyOf(notes));
+    }
+
+    private String transactionFingerprint(BankStatementTransactionEntity tx) {
+        if (tx.getTxDate() == null || tx.getStatement() == null) return null;
+        String bank = tx.getStatement().getBankCode() == null ? "" : tx.getStatement().getBankCode().toUpperCase(java.util.Locale.ROOT);
+        String description = tx.getDescription() == null ? "" : tx.getDescription().trim().toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+        return bank + "|" + tx.getTxDate() + "|" + description + "|" + tx.getWithdrawals() + "|" + tx.getDeposits();
+    }
+
+    private Set<Long> findMatchedTransferIds(List<BankStatementTransactionEntity> transactions) {
+        Set<Long> matched = new HashSet<>();
+        for (BankStatementTransactionEntity withdrawal : transactions) {
+            if (withdrawal.getId() == null || withdrawal.getTxDate() == null || withdrawal.getWithdrawals() == null
+                    || withdrawal.getWithdrawals().signum() <= 0) continue;
+            String description = withdrawal.getDescription() == null ? "" : withdrawal.getDescription().toLowerCase(java.util.Locale.ROOT);
+            if (!looksLikeTransfer(description)) continue;
+            for (BankStatementTransactionEntity deposit : transactions) {
+                if (deposit.getId() == null || deposit.getId().equals(withdrawal.getId()) || deposit.getTxDate() == null
+                        || deposit.getDeposits() == null || deposit.getDeposits().signum() <= 0) continue;
+                if (withdrawal.getStatement().getId().equals(deposit.getStatement().getId())) continue;
+                if (withdrawal.getWithdrawals().compareTo(deposit.getDeposits()) == 0
+                        && Math.abs(java.time.temporal.ChronoUnit.DAYS.between(withdrawal.getTxDate(), deposit.getTxDate())) <= 3) {
+                    matched.add(withdrawal.getId()); matched.add(deposit.getId()); break;
+                }
+            }
+        }
+        return matched;
+    }
+
+    private boolean looksLikeTransfer(String description) {
+        return description.contains("e-transfer") || description.contains("etransfer")
+                || description.contains("interac transfer") || description.contains("transfer sent")
+                || description.contains("transfer to") || description.contains("transfer from");
+    }
+
+    private boolean isNonActivityRow(String description) {
+        return description.contains("closing balance") || description.contains("opening balance")
+                || description.contains("balance forward") || description.contains("previous balance")
+                || description.contains("new balance") || description.contains("statement balance");
+    }
+
+    private String classifyExpense(String description) {
+        if (containsAny(description, "rent", "landlord", "property management")) return "RENT";
+        if (containsAny(description, "grocery", "grocer", "freshco", "walmart", "costco", "no frills", "food basics", "metro", "sobeys")) return "GROCERIES";
+        if (containsAny(description, "uber", "lyft", "esso", "shell", "petro", "gas station", "transit", "bus", "taxi")) return "TRANSPORTATION";
+        if (containsAny(description, "phone", "mobile", "wireless", "rogers", "bell", "telus", "fido", "koodo", "freedom mobile")) return "PHONE";
+        if (containsAny(description, "hydro", "electric", "water", "utility", "enbridge")) return "UTILITIES";
+        if (containsAny(description, "internet", "wifi", "broadband")) return "INTERNET";
+        if (containsAny(description, "netflix", "spotify", "subscription", "disney", "prime video")) return "SUBSCRIPTIONS";
+        if (containsAny(description, "insurance")) return "INSURANCE";
+        return "OTHER";
+    }
+
+    private boolean containsAny(String value, String... terms) {
+        for (String term : terms) if (value.contains(term)) return true;
+        return false;
     }
 
     private ScenarioSimulationResponse.Plan buildPlan(String id, String name, String explanation, int reduction,

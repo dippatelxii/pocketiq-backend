@@ -42,6 +42,7 @@ public class BankStatementTransactionEntity {
     private Instant createdAt = Instant.now();
 
     public Long getId() { return id; }
+    public BankStatementEntity getStatement() { return statement; }
     public LocalDate getTxDate() { return txDate; }
     public String getDescription() { return description; }
     public BigDecimal getWithdrawals() { return withdrawals; }
