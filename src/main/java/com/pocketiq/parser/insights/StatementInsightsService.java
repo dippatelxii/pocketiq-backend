@@ -71,14 +71,14 @@ public class StatementInsightsService {
     public Optional<StatementInsightsResponse> buildInsights(String userId, Long requestedStatementId) {
         List<StatementRow> statements = jdbcTemplate.query(
                 """
-                SELECT s.id, s.bank_code, s.status, s.opening_balance, s.total_deposits,
-                       s.total_withdrawals, s.closing_balance,
-                       MIN(a.transaction_date) AS min_date, MAX(a.transaction_date) AS max_date
+                SELECT s.id, s.bank_code, s.parse_status AS status, s.opening_balance, s.total_deposits,
+                    s.total_withdrawals, s.closing_balance,
+                    MIN(a.tx_date) AS min_date, MAX(a.tx_date) AS max_date
                 FROM bank_statements s
-                LEFT JOIN bank_statement_activity a ON a.statement_id = s.id AND a.user_id = s.user_id
+                LEFT JOIN bank_statement_transactions a ON a.statement_id = s.id AND a.user_id = s.user_id
                 WHERE s.user_id = ?
-                GROUP BY s.id, s.bank_code, s.status, s.opening_balance, s.total_deposits,
-                         s.total_withdrawals, s.closing_balance, s.created_at
+                GROUP BY s.id, s.bank_code, s.parse_status, s.opening_balance, s.total_deposits,
+                    s.total_withdrawals, s.closing_balance, s.created_at
                 ORDER BY s.created_at DESC, s.id DESC
                 """,
                 (rs, rowNum) -> {
@@ -124,10 +124,15 @@ public class StatementInsightsService {
 
         List<ActivityRow> rows = jdbcTemplate.query(
                 """
-                SELECT id, transaction_date, description, withdrawal, deposit, balance
-                FROM bank_statement_activity
+                SELECT id,
+                    tx_date AS transaction_date,
+                    description,
+                    withdrawals AS withdrawal,
+                    deposits AS deposit,
+                    balance
+                FROM bank_statement_transactions
                 WHERE statement_id = ? AND user_id = ?
-                ORDER BY transaction_date ASC, id ASC
+                ORDER BY tx_date ASC, id ASC
                 """,
                 (rs, rowNum) -> {
                     Date txDate = rs.getDate("transaction_date");
