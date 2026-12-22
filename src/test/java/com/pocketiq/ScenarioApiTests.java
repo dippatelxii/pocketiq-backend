@@ -42,6 +42,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class ScenarioApiTests {
 
     private static final String RUN = "/api/what-if/run";
+    private static final String COMPARE = "/api/what-if/compare";
+    private static final String SPENDING = "/api/spending/summary";
     private static final String PASSWORD = "correct-password";
     private static final LocalDate TODAY = LocalDate.now(ZoneId.of("America/Vancouver"));
     private static final LocalDate NEXT_MONTH = TODAY.plusMonths(1);
@@ -57,6 +59,9 @@ class ScenarioApiTests {
     private static final String RENT = """
             {"expenseName": "Rent", "category": "RENT", "amount": 850, "frequency": "MONTHLY",
              "nextDueDate": "%s", "expenseType": "FIXED"}""".formatted(NEXT_MONTH);
+    private static final String GROCERIES = """
+            {"expenseName": "Groceries", "category": "GROCERIES", "amount": 400, "frequency": "MONTHLY",
+             "nextDueDate": "%s", "expenseType": "VARIABLE"}""".formatted(NEXT_MONTH);
     private static final String FEE_INCREASE = """
             {"changes": [{"type": "ONE_OFF_COST", "description": "Fee increase", "amount": 1200,
                           "startDate": "%s"}],
@@ -93,6 +98,93 @@ class ScenarioApiTests {
         assertThat(result.get("baseline").get("items")).hasSize(3);
         assertThat(result.get("withChanges").get("items")).hasSize(4);
         assertThat(result.get("notes")).isEmpty();
+
+        // Rent is a fixed cost, so there is nothing to cut and the whole shortfall remains
+        assertThat(result.get("rebudget").get("cuts")).isEmpty();
+        assertMoney(result.get("rebudget").get("remainingShortfall"), "2249.50");
+    }
+
+    @Test
+    void suggestsCuttingVariableSpendingAndChecksTheCuts() throws Exception {
+        saveOnboarding();
+        send(student, POST, "/api/onboarding/recurring-expenses", GROCERIES).andExpect(status().isCreated());
+
+        JsonNode plan = read(send(student, POST, RUN, FEE_INCREASE).andExpect(status().isOk())).get("rebudget");
+
+        // Groceries can drop by at most a quarter, 100 a month; four cuts from today raise the lowest
+        // point from -3449.50 to -3149.50, which is still short
+        JsonNode cut = plan.get("cuts").get(0);
+        assertThat(cut.get("category").asString()).isEqualTo("GROCERIES");
+        assertMoney(cut.get("cutPerMonth"), "100.00");
+        assertMoney(cut.get("suggestedMonthly"), "300.00");
+        assertMoney(plan.get("shortfall"), "3449.50");
+        assertMoney(plan.get("remainingShortfall"), "3149.50");
+        assertThat(plan.get("steps").get(0).asString())
+                .isEqualTo("Spend $100.00 less on groceries each month, from $400.00 to $300.00");
+    }
+
+    @Test
+    void comparesScenariosAgainstTheSameBaseline() throws Exception {
+        saveOnboarding();
+
+        JsonNode result = read(send(student, POST, COMPARE, """
+                {"scenarios": [
+                   {"name": "Fee increase", "changes": [
+                      {"type": "ONE_OFF_COST", "description": "Fee increase", "amount": 1200, "startDate": "%s"}]},
+                   {"name": "Cheaper room", "changes": [
+                      {"type": "RECURRING_COST_CHANGE", "description": "Cheaper room", "amount": -200,
+                       "startDate": "%s", "category": "RENT"}]}],
+                 "projectUntil": "%s"}""".formatted(NEXT_MONTH, NEXT_MONTH, UNTIL))
+                .andExpect(status().isOk()));
+
+        assertMoney(result.get("baseline").get("endingBalance"), "-1049.50");
+        JsonNode fee = result.get("scenarios").get(0);
+        JsonNode room = result.get("scenarios").get(1);
+        assertThat(fee.get("name").asString()).isEqualTo("Fee increase");
+        assertMoney(fee.get("endingBalanceChange"), "-1200.00");
+        assertMoney(fee.get("shortfall"), "2249.50");
+        assertMoney(room.get("endingBalance"), "-449.50");
+        assertMoney(room.get("endingBalanceChange"), "600.00");
+        assertMoney(room.get("shortfall"), "649.50");
+        assertThat(result.get("safestScenario").asString()).isEqualTo("Cheaper room");
+    }
+
+    @Test
+    void rejectsDuplicateScenarioNamesAndInvalidChanges() throws Exception {
+        JsonNode errors = read(send(student, POST, COMPARE, """
+                {"scenarios": [
+                   {"name": "Plan", "changes": [
+                      {"type": "ONE_OFF_COST", "description": "Fee", "amount": 0, "startDate": "%s"}]},
+                   {"name": " plan ", "changes": [
+                      {"type": "ONE_OFF_COST", "description": "Fee", "amount": 10, "startDate": "%s"}]}]}"""
+                .formatted(NEXT_MONTH, NEXT_MONTH))
+                .andExpect(status().isBadRequest())).get("fieldErrors");
+
+        assertThat(errors.get("scenarios[0].changes[0].amount").asString()).isEqualTo("Amount cannot be zero");
+        assertThat(errors.get("scenarios[1].name").asString()).isEqualTo("Each scenario needs a different name");
+    }
+
+    @Test
+    void requiresAtLeastTwoScenariosToCompare() throws Exception {
+        send(student, POST, COMPARE, """
+                {"scenarios": [{"name": "Only one", "changes": [
+                   {"type": "ONE_OFF_COST", "description": "Fee", "amount": 10, "startDate": "%s"}]}]}"""
+                .formatted(NEXT_MONTH))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void summarizesMonthlySpending() throws Exception {
+        saveOnboarding();
+        send(student, POST, "/api/onboarding/recurring-expenses", GROCERIES).andExpect(status().isCreated());
+
+        JsonNode summary = read(send(student, GET, SPENDING, null).andExpect(status().isOk()));
+
+        assertMoney(summary.get("totalMonthly"), "1250.00");
+        assertMoney(summary.get("fixedMonthly"), "850.00");
+        assertMoney(summary.get("variableMonthly"), "400.00");
+        assertThat(summary.get("categories").get(0).get("category").asString()).isEqualTo("RENT");
+        assertMoney(summary.get("categories").get(1).get("sharePercent"), "32.0");
     }
 
     @Test
@@ -160,6 +252,7 @@ class ScenarioApiTests {
     void requiresAuthentication() throws Exception {
         mockMvc.perform(request(POST, RUN).contentType(MediaType.APPLICATION_JSON).content(FEE_INCREASE))
                 .andExpect(status().isUnauthorized());
+        mockMvc.perform(request(GET, SPENDING)).andExpect(status().isUnauthorized());
     }
 
     // --- Helpers ---
