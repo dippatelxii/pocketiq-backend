@@ -1,123 +1,80 @@
-
 package com.pocketiq.service;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 import com.pocketiq.dto.AuthResponse;
 import com.pocketiq.dto.RegisterRequest;
+import com.pocketiq.dto.LoginRequest;
 import com.pocketiq.entity.User;
 import com.pocketiq.enums.AuthProvider;
 import com.pocketiq.enums.Role;
 import com.pocketiq.repository.UserRepository;
 
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.JwtClaimsSet;
+import org.springframework.security.oauth2.jwt.JwtEncoder;
+import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.stereotype.Service;
-import com.pocketiq.dto.LoginRequest;
 
 @Service
 public class AuthService {
-
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
+    private final JwtEncoder jwtEncoder;
 
-    public AuthService(
-            UserRepository userRepository,
-            PasswordEncoder passwordEncoder) {
-
+    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, JwtEncoder jwtEncoder) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
+        this.jwtEncoder = jwtEncoder;
     }
 
     public AuthResponse register(RegisterRequest request) {
-
-        // 1. Check password confirmation
-        if (!request.getPassword()
-                .equals(request.getConfirmPassword())) {
-            throw new IllegalArgumentException(
-                "Passwords do not match"
-            );
+        if (!request.getPassword().equals(request.getConfirmPassword())) {
+            throw new IllegalArgumentException("Passwords do not match");
         }
-
-        // 2. Normalize email
-        String email = request.getEmail()
-                .trim()
-                .toLowerCase();
-
-        // 3. Check whether email already exists
+        String email = request.getEmail().trim().toLowerCase();
         if (userRepository.existsByEmailIgnoreCase(email)) {
-            throw new IllegalArgumentException(
-                "Email is already registered"
-            );
+            throw new IllegalArgumentException("Email is already registered");
         }
-
-        // 4. Create new user
         User user = new User();
-
         user.setFirstName(request.getFirstName().trim());
         user.setLastName(request.getLastName().trim());
         user.setEmail(email);
-
-        // 5. Hash password using BCrypt
-        user.setPassword(
-            passwordEncoder.encode(request.getPassword())
-        );
-
-        // 6. Set default account details
+        user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setRole(Role.STUDENT);
         user.setProvider(AuthProvider.LOCAL);
-
-        // 7. Save user in database
-        User savedUser = userRepository.save(user);
-
-        // 8. Return response
-        return new AuthResponse(
-            savedUser.getId(),
-            savedUser.getFirstName(),
-            savedUser.getLastName(),
-            savedUser.getEmail(),
-            "Registration successful"
-        );
-    }
-    
-
-public AuthResponse login(LoginRequest request) {
-
-    // 1. Normalize email
-    String email = request.getEmail()
-            .trim()
-            .toLowerCase();
-
-    // 2. Find user by email
-    User user = userRepository.findByEmailIgnoreCase(email)
-            .orElseThrow(() -> new IllegalArgumentException(
-                "Invalid email or password"
-            ));
-
-    // 3. Check whether this is a local account
-    if (user.getProvider() != AuthProvider.LOCAL) {
-        throw new IllegalArgumentException(
-            "Please sign in using Google"
-        );
+        return response(userRepository.save(user), "Registration successful");
     }
 
-    // 4. Verify entered password against stored BCrypt hash
-    boolean passwordMatches = passwordEncoder.matches(
-            request.getPassword(),
-            user.getPassword()
-    );
-
-    if (!passwordMatches) {
-        throw new IllegalArgumentException(
-            "Invalid email or password"
-        );
+    public AuthResponse login(LoginRequest request) {
+        String email = request.getEmail().trim().toLowerCase();
+        User user = userRepository.findByEmailIgnoreCase(email)
+            .orElseThrow(() -> new IllegalArgumentException("Invalid email or password"));
+        if (user.getProvider() != AuthProvider.LOCAL) {
+            throw new IllegalArgumentException("Please sign in using Google");
+        }
+        if (!passwordEncoder.matches(request.getPassword(), user.getPassword())) {
+            throw new IllegalArgumentException("Invalid email or password");
+        }
+        return response(user, "Login successful");
     }
 
-    // 5. Return user information
-    return new AuthResponse(
-            user.getId(),
-            user.getFirstName(),
-            user.getLastName(),
-            user.getEmail(),
-            "Login successful"
-    );
-}
-
+    private AuthResponse response(User user, String message) {
+        Instant now = Instant.now();
+        JwtClaimsSet claims = JwtClaimsSet.builder()
+            .issuer("pocketiq")
+            .issuedAt(now)
+            .expiresAt(now.plus(7, ChronoUnit.DAYS))
+            .subject(user.getEmail())
+            .claim("userId", user.getId())
+            .claim("firstName", user.getFirstName())
+            .claim("lastName", user.getLastName())
+            .build();
+        String token = jwtEncoder.encode(JwtEncoderParameters.from(
+            JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
+        return new AuthResponse(user.getId(), user.getFirstName(), user.getLastName(), user.getEmail(), message, token);
+    }
 }
