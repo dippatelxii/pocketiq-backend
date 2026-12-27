@@ -1,0 +1,17 @@
+package com.pocketiq.enums;
+
+public enum Province {
+    ALBERTA,
+    BRITISH_COLUMBIA,
+    MANITOBA,
+    NEW_BRUNSWICK,
+    NEWFOUNDLAND_AND_LABRADOR,
+    NORTHWEST_TERRITORIES,
+    NOVA_SCOTIA,
+    NUNAVUT,
+    ONTARIO,
+    PRINCE_EDWARD_ISLAND,
+    QUEBEC,
+    SASKATCHEWAN,
+    YUKON
+}
